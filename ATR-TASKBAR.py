@@ -342,11 +342,30 @@ def _on_toggle(icon, menu_item):
     icon.title = f"{APP_NAME} — {'Pausado' if _paused else 'Activo'}"
     icon.update_menu()
 
+SETTINGS_KEY = rf"Software\{APP_NAME}"
+
+def _load_setting(name, default):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SETTINGS_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return value
+    except OSError:
+        return default
+
+def _save_setting(name, value):
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, SETTINGS_KEY) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
+    except OSError:
+        pass
+
 def _media_checked(menu_item):
     return _media.enabled
 
 def _on_media_toggle(icon, menu_item):
-    _media.set_enabled(not _media.enabled)
+    enabled = not _media.enabled
+    _media.set_enabled(enabled)
+    _save_setting("ShowMedia", enabled)
     icon.update_menu()
 
 def _on_exit(icon, menu_item):
@@ -370,6 +389,7 @@ def main():
     threading.Thread(target=_hook_thread_func, daemon=True).start()
     threading.Thread(target=_worker_func,      daemon=True).start()
 
+    _media.enabled = bool(_load_setting("ShowMedia", 1))
     _media.on_layout = _reposition_event.set
     _media.start()
 
