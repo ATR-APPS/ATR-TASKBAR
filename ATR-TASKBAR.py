@@ -1,5 +1,7 @@
 import sys
 import os
+import gc
+import json
 import threading
 import time
 import winreg
@@ -22,14 +24,22 @@ WINEVENT_OUTOFCONTEXT      = 0x0000
 EVENT_SYSTEM_FOREGROUND    = 0x0003
 EVENT_SYSTEM_MINIMIZESTART = 0x0016
 EVENT_SYSTEM_MINIMIZEEND   = 0x0017
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+OBJID_WINDOW               = 0
 
-# shell hook: only fires for windows that own a taskbar button
 HSHELL_WINDOWCREATED   = 1
 HSHELL_WINDOWDESTROYED = 2
 HSHELL_WINDOWREPLACED  = 13
 
-FALLBACK_INTERVAL = 15.0  # periodic safety re-check (s)
-FOLLOWUP_DELAY    = 0.4   # second pass after an event, buttons may still animate
+WM_APP_REHOOK = 0x8002
+
+FALLBACK_INTERVAL = 15.0
+FOLLOWUP_DELAY    = 0.4
+DEBOUNCE          = 0.03
+ANIM_DURATION     = 0.20
+SETTLE_STEP       = 0.05
+SETTLE_MAX        = 0.6
+MOVE_THRESHOLD    = 3
 
 _user32   = ctypes.windll.user32
 _kernel32 = ctypes.windll.kernel32
@@ -45,6 +55,13 @@ _paused           = False
 _running          = True
 _reposition_event = threading.Event()
 _hook_thread_id   = 0
+
+_last_x       = None
+_animating    = False
+_task_sw_hwnd = None
+_rebar_hwnd   = None
+_explorer_tid = 0
+_explorer_pid = 0
 
 _UIA_TreeScope_Children = 0x2
 
@@ -75,6 +92,22 @@ def _set_dpi_aware():
             _user32.SetProcessDPIAware()
         except Exception:
             pass
+
+def _lower_priority():
+    try:
+        _kernel32.SetPriorityClass(_kernel32.GetCurrentProcess(),
+                                   0x00004000)
+    except Exception:
+        pass
+
+def _trim_memory():
+    gc.collect()
+    gc.freeze()
+    try:
+        _kernel32.SetProcessWorkingSetSize(_kernel32.GetCurrentProcess(),
+                                           ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
 
 def _hide_console():
     hwnd = _kernel32.GetConsoleWindow()
@@ -133,7 +166,9 @@ def _measure_content_width(task_sw, task_sw_rect):
         if elem is None:
             return 0
 
-        cond     = uia.CreateTrueCondition()
+        cond = getattr(_get_uia, '_true_cond', None)
+        if cond is None:
+            cond = _get_uia._true_cond = uia.CreateTrueCondition()
         children = elem.FindAll(UIA.TreeScope_Children, cond)
         if children is None or children.Length == 0:
             return 0
@@ -164,56 +199,121 @@ def _measure_content_width(task_sw, task_sw_rect):
         return 0
 
 
+_SWP_MOVE_FLAGS = (SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                   SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS)
+
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype  = wintypes.DWORD
+_kernel32.GetCurrentThread.restype        = wintypes.HANDLE
+_kernel32.SetThreadPriority.argtypes      = [wintypes.HANDLE, ctypes.c_int]
+
+
+def _move(task_sw, x, y):
+    _user32.SetWindowPos(task_sw, None, x, y, 0, 0, _SWP_MOVE_FLAGS)
+
+
 def _animate_to(task_sw, from_x, to_x, y):
+    global _animating
     delta = to_x - from_x
     if abs(delta) < 2:
+        _move(task_sw, to_x, y)
         return
-    steps = 12
-    step_ms = 0.015
-    for i in range(1, steps + 1):
-        t = i / steps
-        ease = t * (2 - t)
-        x = int(round(from_x + delta * ease))
-        _user32.SetWindowPos(
-            task_sw, None, x, y, 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
-        )
-        time.sleep(step_ms)
+    _animating = True
+    try:
+        start = time.perf_counter()
+        last = from_x
+        while True:
+            t = min(1.0, (time.perf_counter() - start) / ANIM_DURATION)
+            ease = 1 - (1 - t) ** 3
+            x = int(round(from_x + delta * ease))
+            if x != last:
+                _move(task_sw, x, y)
+                last = x
+            if t >= 1.0:
+                break
+            time.sleep(0.008)
+        if last != to_x:
+            _move(task_sw, to_x, y)
+    finally:
+        _animating = False
+
+
+def _locate():
+    taskbar = _find(None, "Shell_TrayWnd")
+    if not taskbar:
+        return None
+    rebar = _find(taskbar, "ReBarWindow32")
+    if not rebar:
+        return None
+    task_sw = _find(rebar, "MSTaskSwWClass")
+    if not task_sw:
+        return None
+    return taskbar, rebar, task_sw
+
+
+def _target_x(tb, rb, task_sw):
+    toolbar_w = _measure_content_width(task_sw, _rect(task_sw))
+    if toolbar_w <= 0:
+        return None
+    left_margin = int((tb[2] - tb[0] - toolbar_w) / 2)
+    if _media.right_edge:
+        left_margin = max(left_margin, _media.right_edge - tb[0] + 12)
+    return left_margin - (rb[0] - tb[0])
+
+
+def _track_explorer(task_sw, rebar):
+    global _task_sw_hwnd, _rebar_hwnd, _explorer_tid, _explorer_pid, _last_x
+    if task_sw != _task_sw_hwnd:
+        _last_x = None
+    _task_sw_hwnd, _rebar_hwnd = task_sw, rebar
+    pid = wintypes.DWORD()
+    tid = _user32.GetWindowThreadProcessId(task_sw, ctypes.byref(pid))
+    _explorer_tid, _explorer_pid = tid, pid.value
+    if tid and tid != _location_hook_tid and _hook_thread_id:
+        _user32.PostThreadMessageW(_hook_thread_id, WM_APP_REHOOK, 0, 0)
 
 
 def _center_taskbar():
-    taskbar = _find(None, "Shell_TrayWnd")
-    if not taskbar:
+    global _last_x
+    found = _locate()
+    if not found:
         return
+    taskbar, rebar, task_sw = found
+    _track_explorer(task_sw, rebar)
 
-    tb = _rect(taskbar)
-    taskbar_width = tb[2] - tb[0]
-
-    rebar = _find(taskbar, "ReBarWindow32")
-    if not rebar:
-        return
-    rb = _rect(rebar)
-
-    task_sw = _find(rebar, "MSTaskSwWClass")
-    if not task_sw:
-        return
-    tsw = _rect(task_sw)
-
-    toolbar_w = _measure_content_width(task_sw, tsw)
-    if toolbar_w <= 0:
-        return
-
-    left_margin = int((taskbar_width - toolbar_w) / 2)
-
-    # keep centered icons clear of the now-playing widget
-    if _media.right_edge:
-        left_margin = max(left_margin, _media.right_edge - tb[0] + 12)
-
-    target_x = left_margin - (rb[0] - tb[0])
-    current_x = tsw[0] - rb[0]
+    tb, rb, tsw = _rect(taskbar), _rect(rebar), _rect(task_sw)
     y = tsw[1] - rb[1]
+    current_x = tsw[0] - rb[0]
 
-    _animate_to(task_sw, current_x, target_x, y)
+    if _last_x is not None and abs(current_x - _last_x) > 2:
+        _move(task_sw, _last_x, y)
+        current_x = _last_x
+        time.sleep(SETTLE_STEP)
+
+    target = _target_x(tb, rb, task_sw)
+    if target is None:
+        return
+
+    if abs(target - current_x) <= MOVE_THRESHOLD:
+        _last_x = current_x
+        return
+
+    deadline = time.monotonic() + SETTLE_MAX
+    while time.monotonic() < deadline and _running:
+        time.sleep(SETTLE_STEP)
+        nxt = _target_x(tb, rb, task_sw)
+        if nxt is None:
+            return
+        if abs(nxt - target) <= 1:
+            break
+        target = nxt
+
+    tsw = _rect(task_sw)
+    current_x = tsw[0] - rb[0]
+    if _last_x is not None and abs(current_x - _last_x) > 2:
+        current_x = _last_x
+    _animate_to(task_sw, current_x, target, y)
+    _last_x = target
 
 
 _WinEventProc = ctypes.WINFUNCTYPE(
@@ -223,11 +323,18 @@ _WinEventProc = ctypes.WINFUNCTYPE(
 )
 
 def _on_win_event(hHook, event, hwnd, idObject, idChild, tid, evt_time):
+    if event == EVENT_OBJECT_LOCATIONCHANGE:
+        if (idObject != OBJID_WINDOW or not hwnd or hwnd != _task_sw_hwnd
+                or _animating or _last_x is None or not _rebar_hwnd):
+            return
+        if abs((_rect(hwnd)[0] - _rect(_rebar_hwnd)[0]) - _last_x) <= 2:
+            return
     _reposition_event.set()
 
 _win_event_proc = _WinEventProc(_on_win_event)
 
 _SHELLHOOK_MSG = 0
+_location_hook_tid = 0
 
 
 def _shell_proc(hwnd, msg, wparam, lparam):
@@ -249,7 +356,7 @@ def _create_shell_hook_window():
     wc.hInstance = hinst
     wc.lpszClassName = "ATRTaskbarShellHook"
     _user32.RegisterClassExW(ctypes.byref(wc))
-    hwnd = _user32.CreateWindowExW(0x80, "ATRTaskbarShellHook", "", 0,  # WS_EX_TOOLWINDOW, hidden
+    hwnd = _user32.CreateWindowExW(0x80, "ATRTaskbarShellHook", "", 0,
                                    0, 0, 0, 0, None, None, hinst, None)
     if not hwnd:
         return None
@@ -260,9 +367,22 @@ def _create_shell_hook_window():
     return hwnd
 
 
+def _hook_location(current):
+    global _location_hook_tid
+    if current:
+        _user32.UnhookWinEvent(current)
+    tid, pid = _explorer_tid, _explorer_pid
+    _location_hook_tid = tid
+    if not tid:
+        return None
+    return _user32.SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None,
+        _win_event_proc, pid, tid, WINEVENT_OUTOFCONTEXT,
+    ) or None
+
+
 def _hook_thread_func():
     global _hook_thread_id
-    _hook_thread_id = _kernel32.GetCurrentThreadId()
 
     shell_hwnd = _create_shell_hook_window()
 
@@ -278,15 +398,25 @@ def _hook_thread_func():
             hooks.append(h)
 
     msg = wintypes.MSG()
+    _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+    _hook_thread_id = _kernel32.GetCurrentThreadId()
+    loc_hook = _hook_location(None)
+
     while _running:
         ret = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
         if ret <= 0:
             break
+        if not msg.hWnd and msg.message == WM_APP_REHOOK:
+            if _explorer_tid != _location_hook_tid:
+                loc_hook = _hook_location(loc_hook)
+            continue
         _user32.TranslateMessage(ctypes.byref(msg))
         _user32.DispatchMessageW(ctypes.byref(msg))
 
     for h in hooks:
         _user32.UnhookWinEvent(h)
+    if loc_hook:
+        _user32.UnhookWinEvent(loc_hook)
     if shell_hwnd:
         _user32.DeregisterShellHookWindow(shell_hwnd)
         _user32.DestroyWindow(shell_hwnd)
@@ -294,13 +424,17 @@ def _hook_thread_func():
 
 def _worker_func():
     _ole32.CoInitialize(None)
+    try:
+        _kernel32.SetThreadPriority(_kernel32.GetCurrentThread(), 2)
+    except Exception:
+        pass
     timeout = FALLBACK_INTERVAL
     while _running:
         triggered = _reposition_event.wait(timeout=timeout)
         if not _running:
             break
         if triggered:
-            time.sleep(0.05)  # debounce bursts of events
+            time.sleep(DEBOUNCE)
             _reposition_event.clear()
             timeout = FOLLOWUP_DELAY
         else:
@@ -337,14 +471,31 @@ def _toggle_label(menu_item):
     return "Reanudar" if _paused else "Pausar"
 
 def _on_toggle(icon, menu_item):
-    global _paused
+    global _paused, _last_x
     _paused = not _paused
+    _last_x = None
+    if not _paused:
+        _reposition_event.set()
     icon.title = f"{APP_NAME} — {'Pausado' if _paused else 'Activo'}"
     icon.update_menu()
 
-SETTINGS_KEY = rf"Software\{APP_NAME}"
+SETTINGS_KEY  = rf"Software\{APP_NAME}"
+SETTINGS_DIR  = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+
+
+def _read_settings_file():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 def _load_setting(name, default):
+    data = _read_settings_file()
+    if name in data:
+        return data[name]
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SETTINGS_KEY) as key:
             value, _ = winreg.QueryValueEx(key, name)
@@ -353,9 +504,22 @@ def _load_setting(name, default):
         return default
 
 def _save_setting(name, value):
+    data = _read_settings_file()
+    data[name] = int(value)
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SETTINGS_FILE)
+    except OSError:
+        pass
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, SETTINGS_KEY) as key:
             winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
+            winreg.FlushKey(key)
     except OSError:
         pass
 
@@ -383,15 +547,21 @@ def main():
     _single_instance()
     _set_dpi_aware()
     _hide_console()
+    _lower_priority()
     _add_to_startup()
+
+    _media.enabled = bool(int(_load_setting("ShowMedia", 1)))
 
     _reposition_event.set()
     threading.Thread(target=_hook_thread_func, daemon=True).start()
     threading.Thread(target=_worker_func,      daemon=True).start()
 
-    _media.enabled = bool(_load_setting("ShowMedia", 1))
     _media.on_layout = _reposition_event.set
     _media.start()
+
+    t = threading.Timer(15.0, _trim_memory)
+    t.daemon = True
+    t.start()
 
     pystray.Icon(
         APP_NAME,

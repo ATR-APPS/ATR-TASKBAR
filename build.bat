@@ -6,7 +6,6 @@ echo  ATR-TASKBAR - Build Script
 echo ============================================================
 echo.
 
-:: ── Locate Python ─────────────────────────────────────────────────────────────
 set PYTHON=
 for %%C in (python py python3) do (
     if not defined PYTHON (
@@ -22,18 +21,15 @@ if not defined PYTHON (
 echo  Using: %PYTHON%
 echo.
 
-:: ── Step 1: dependencies ──────────────────────────────────────────────────────
 echo [1/4] Installing runtime dependencies...
 %PYTHON% -m pip install -r requirements.txt
 if errorlevel 1 ( echo ERROR: pip install failed. & pause & exit /b 1 )
 
-:: ── Step 2: PyInstaller ───────────────────────────────────────────────────────
 echo.
 echo [2/4] Installing PyInstaller...
-%PYTHON% -m pip install pyinstaller
+%PYTHON% -m pip install -U "pyinstaller>=6.6"
 if errorlevel 1 ( echo ERROR: PyInstaller install failed. & pause & exit /b 1 )
 
-:: ── Step 3: pre-generate UIAutomation comtypes bindings ───────────────────────
 echo.
 echo [3/4] Pre-generating UIAutomation bindings for comtypes...
 %PYTHON% -c "import comtypes.client; comtypes.client.GetModule('UIAutomationCore.dll'); print('  UIAutomationClient bindings OK')"
@@ -42,10 +38,12 @@ if errorlevel 1 (
     echo          The .exe may fail to measure taskbar content width.
 )
 
-:: ── Step 4: build ─────────────────────────────────────────────────────────────
 echo.
 echo [4/4] Building ATR-TASKBAR.exe ...
-%PYTHON% -m PyInstaller --onefile --noconsole ^
+%PYTHON% -m PyInstaller --onefile --noconsole --noconfirm --clean ^
+    --optimize 1 ^
+    --exclude-module tkinter --exclude-module unittest --exclude-module pydoc ^
+    --exclude-module doctest --exclude-module test ^
     --name ATR-TASKBAR ^
     --icon=logo\logo.ico ^
     --add-data "logo\logo.png;logo" ^

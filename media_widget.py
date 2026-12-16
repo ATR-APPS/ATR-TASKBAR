@@ -1,14 +1,3 @@
-"""Now-playing widget for the Windows 10 taskbar.
-
-Reads the system media sessions (Spotify, YouTube in the browser, ...) through
-GlobalSystemMediaTransportControls - the same API ATR-NOTCH uses - and draws a
-square cover + title in a per-pixel-alpha layered child window embedded in
-the taskbar, right after the Start / search / task view buttons.
-
-Left click opens a flyout above the taskbar with the playback controls
-(previous, play / pause, next).
-"""
-
 import asyncio
 import ctypes
 import ctypes.wintypes as wt
@@ -26,11 +15,9 @@ try:
     )
     from winrt.windows.storage.streams import Buffer, InputStreamOptions
     AVAILABLE = True
-except Exception:  # winrt packages missing
+except Exception:
     AVAILABLE = False
 
-
-# ── Win32 ────────────────────────────────────────────────────────────────────
 
 _user32 = ctypes.windll.user32
 _gdi32 = ctypes.windll.gdi32
@@ -105,9 +92,9 @@ AC_SRC_OVER, AC_SRC_ALPHA = 0, 1
 IDC_HAND = 32649
 VK_LBUTTON, VK_RBUTTON = 0x01, 0x02
 SM_YVIRTUALSCREEN = 77
-POPUP_TIMER = 2      # timer id that watches the open flyout
+POPUP_TIMER = 2
 POPUP_POLL_MS = 80
-POPUP_IDLE = 5.0     # flyout closes after this long without the cursor on it
+POPUP_IDLE = 5.0
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -137,10 +124,8 @@ def _rect(hwnd):
     return r.left, r.top, r.right, r.bottom
 
 
-# ── Media state ──────────────────────────────────────────────────────────────
-
-PAUSED_LINGER = 60.0  # seconds a paused session stays visible
-POLL_FALLBACK = 5.0   # safety re-poll; changes normally arrive via WinRT events
+PAUSED_LINGER = 60.0
+POLL_FALLBACK = 5.0
 
 
 class _Media:
@@ -152,8 +137,6 @@ class _Media:
 
 
 def _trim_branding(img):
-    """Port of ATR-NOTCH ArtworkTrim: Spotify thumbnails carry the cover framed
-    on a solid band with the logo underneath. Crop back to the square cover."""
     w, h = img.size
     if w < 16 or h < 16:
         return img
@@ -180,15 +163,15 @@ def _square(img):
 
 
 class _MediaWatcher:
-    """Polls the media sessions on its own asyncio loop."""
 
-    def __init__(self, on_change):
+    def __init__(self, on_change, is_active=lambda: True):
         self._on_change = on_change
+        self._is_active = is_active
         self._loop = asyncio.new_event_loop()
         self._session = None
         self._covers = {}
         self._paused_since = {}
-        self._subs = {}  # app id -> (session, playback token, properties token)
+        self._subs = {}
         self._wake = None
         self.current = None
 
@@ -196,7 +179,6 @@ class _MediaWatcher:
         threading.Thread(target=self._run, daemon=True).start()
 
     def command(self, action):
-        """action: 'prev', 'toggle' or 'next'."""
         s = self._session
         if s is not None:
             asyncio.run_coroutine_threadsafe(self._command(s, action), self._loop)
@@ -214,16 +196,36 @@ class _MediaWatcher:
         await self._poll()
 
     def _run(self):
-        _ole32.CoInitializeEx(None, 0)  # MTA
+        _ole32.CoInitializeEx(None, 0)
         asyncio.set_event_loop(self._loop)
         self._loop.run_until_complete(self._main())
 
     def _notify(self, *_):
-        # WinRT events arrive on arbitrary threads
         try:
             self._loop.call_soon_threadsafe(self._wake.set)
         except Exception:
             pass
+
+    def _drop_subscriptions(self):
+        for s, t1, t2 in self._subs.values():
+            try:
+                s.remove_playback_info_changed(t1)
+                s.remove_media_properties_changed(t2)
+            except Exception:
+                pass
+        self._subs.clear()
+        m = getattr(self, "_manager", None)
+        tok = getattr(self, "_sessions_token", None)
+        if m is not None and tok is not None:
+            try:
+                m.remove_sessions_changed(tok)
+            except Exception:
+                pass
+        self._manager = None
+        self._sessions_token = None
+
+    def wake(self):
+        self._notify()
 
     def _sync_subscriptions(self, sessions):
         current = {}
@@ -254,21 +256,30 @@ class _MediaWatcher:
         self._wake = asyncio.Event()
         manager = None
         while True:
+            if not self._is_active():
+                self._drop_subscriptions()
+                manager = None
+                self._session = None
+                self.current = None
+                self._covers.clear()
+                self._wake.clear()
+                await self._wake.wait()
+                continue
             try:
                 if manager is None:
                     manager = await _SessionManager.request_async()
                     self._subs.clear()
                     try:
-                        manager.add_sessions_changed(self._notify)
+                        self._sessions_token = manager.add_sessions_changed(self._notify)
                     except Exception:
-                        pass
+                        self._sessions_token = None
                 self._manager = manager
                 await self._poll()
             except Exception:
                 manager = None
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=POLL_FALLBACK)
-                await asyncio.sleep(0.1)  # coalesce event bursts
+                await asyncio.sleep(0.1)
             except asyncio.TimeoutError:
                 pass
             self._wake.clear()
@@ -347,8 +358,6 @@ class _MediaWatcher:
         self._on_change()
 
 
-# ── Rendering ────────────────────────────────────────────────────────────────
-
 _FONTS_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 _font_cache = {}
 
@@ -400,7 +409,6 @@ def _text_layer(size, xy, text, font, alpha, anchor="lm"):
 
 
 def _render(media, height, scale):
-    """The compact widget that lives inside the taskbar: cover + title."""
     cover_px = max(16, round(height * 0.7))
     gap = round(10 * scale)
     pad_r = round(6 * scale)
@@ -411,7 +419,6 @@ def _render(media, height, scale):
     text_w = int(font.getlength(title)) + 1
     width = cover_px + gap + text_w + pad_r
 
-    # alpha 1 everywhere so the whole rectangle receives clicks
     img = Image.new("RGBA", (width, height), (0, 0, 0, 1))
     cover = _rounded_cover(media, cover_px, round(4 * scale), 255 if media.playing else 150)
     img.alpha_composite(cover, (0, (height - cover_px) // 2))
@@ -421,8 +428,6 @@ def _render(media, height, scale):
 
 
 def _rounded_poly(draw, pts, r, fill):
-    """Filled polygon with softly rounded corners: shrink it towards its
-    centroid by r and stroke the outline with a 2r round-jointed pen."""
     cx = sum(p[0] for p in pts) / len(pts)
     cy = sum(p[1] for p in pts) / len(pts)
     inner = []
@@ -435,21 +440,19 @@ def _rounded_poly(draw, pts, r, fill):
 
 
 def _draw_icon(draw, action, cx, cy, size, playing, fill):
-    """macOS-style transport icons centred on (cx, cy); size = icon height."""
     h = size / 2
     r = size * 0.08
     if action == "toggle":
-        if playing:  # pause: two rounded bars
+        if playing:
             bw, gap = size * 0.3, size * 0.26
             draw.rounded_rectangle([cx - gap / 2 - bw, cy - h, cx - gap / 2, cy + h],
                                    bw * 0.35, fill=fill)
             draw.rounded_rectangle([cx + gap / 2, cy - h, cx + gap / 2 + bw, cy + h],
                                    bw * 0.35, fill=fill)
-        else:  # play
+        else:
             _rounded_poly(draw, [(cx - h * 0.8, cy - h), (cx - h * 0.8, cy + h),
                                  (cx + h * 0.95, cy)], r, fill)
         return
-    # previous / next: two touching triangles
     tw = size * 0.86
     d = 1 if action == "next" else -1
     for k in (0, 1):
@@ -461,7 +464,6 @@ CONTROLS = ("prev", "toggle", "next")
 
 
 def _frost(backdrop, width, height, scale):
-    """Heavy blur + light grey veil, like the macOS material."""
     small = (max(1, width // 8), max(1, height // 8))
     glass = backdrop.convert("RGB").resize(small, Image.BILINEAR)
     glass = glass.filter(ImageFilter.GaussianBlur(1.5))
@@ -472,8 +474,6 @@ def _frost(backdrop, width, height, scale):
 
 
 def _render_popup(media, scale, width, height, backdrop=None, hover=None):
-    """Thin frosted pill with the transport controls, shown above the widget.
-    Returns (image, buttons) with buttons = [(x0, y0, x1, y1, action)]."""
     ss = 4
     radius = round(height * 0.32)
 
@@ -487,14 +487,12 @@ def _render_popup(media, scale, width, height, backdrop=None, hover=None):
     glass.putalpha(mask.resize((width, height), Image.LANCZOS))
     img = glass
 
-    # hairline highlight on the edge
     edge = Image.new("RGBA", (width * ss, height * ss), (0, 0, 0, 0))
     ImageDraw.Draw(edge).rounded_rectangle([0, 0, width * ss - 1, height * ss - 1],
                                            radius=radius * ss, outline=(255, 255, 255, 38),
                                            width=ss)
     img.alpha_composite(edge.resize((width, height), Image.LANCZOS))
 
-    # prev at the left, play / pause centred, next at the right (like macOS)
     icon = height * 0.32
     inset = max(height * 0.75, width * 0.17)
     centers = (inset, width / 2, width - inset)
@@ -521,9 +519,8 @@ def _render_popup(media, scale, width, height, backdrop=None, hover=None):
 
 
 def _paint(hwnd, img, x, y):
-    """Blit a PIL RGBA image into a layered window at (x, y)."""
     w, h = img.size
-    r, g, b, a = img.convert("RGBa").split()  # premultiplied
+    r, g, b, a = img.convert("RGBa").split()
     data = Image.merge("RGBA", (b, g, r, a)).tobytes()
 
     bmi = BITMAPINFOHEADER()
@@ -550,8 +547,6 @@ def _paint(hwnd, img, x, y):
     return w
 
 
-# ── Window ───────────────────────────────────────────────────────────────────
-
 class TaskbarMediaWidget:
     CLASS_NAME = "ATRTaskbarMedia"
     POPUP_CLASS = "ATRTaskbarMediaPopup"
@@ -559,16 +554,15 @@ class TaskbarMediaWidget:
     def __init__(self):
         self.hwnd = None
         self.enabled = True
-        self.right_edge = 0  # screen x where the widget ends (0 = hidden)
-        self.on_layout = None  # called when right_edge changes
-        self._watcher = _MediaWatcher(self._request_refresh)
+        self.right_edge = 0
+        self.on_layout = None
+        self._watcher = _MediaWatcher(self._request_refresh, lambda: self.enabled)
         self._shown_key = None
         self._geometry = None
         self._visible = False
         self._stopping = False
         self._parent = None
         self._width = 0
-        # flyout with the playback controls
         self._popup = None
         self._popup_open = False
         self._popup_key = None
@@ -578,7 +572,6 @@ class TaskbarMediaWidget:
         self._backdrop = None
         self._last_active = 0.0
 
-    # public ------------------------------------------------------------------
     def start(self):
         if not AVAILABLE:
             return
@@ -587,14 +580,14 @@ class TaskbarMediaWidget:
 
     def set_enabled(self, enabled):
         self.enabled = enabled
+        self._watcher.wake()
         self._request_refresh()
 
     def stop(self):
         self._stopping = True
         if self.hwnd:
-            _user32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            _user32.PostMessageW(self.hwnd, 0x0010, 0, 0)
 
-    # internals ---------------------------------------------------------------
     def _request_refresh(self):
         self._shown_key = None
         self._popup_key = None
@@ -617,10 +610,6 @@ class TaskbarMediaWidget:
         self._register(self.CLASS_NAME, self._wndproc, hinst)
         self._register(self.POPUP_CLASS, self._popup_wndproc, hinst)
 
-        # The widget is a child window *inside* Shell_TrayWnd, so it shares the
-        # taskbar's z-band: it stays visible with Start open, hides with the
-        # taskbar under fullscreen apps and slides with it on auto-hide.
-        # If explorer restarts the taskbar (and our child) die: recreate.
         while not self._stopping:
             taskbar = _user32.FindWindowW("Shell_TrayWnd", None)
             if not taskbar:
@@ -696,14 +685,13 @@ class TaskbarMediaWidget:
                 return action
         return None
 
-    # flyout ------------------------------------------------------------------
     def _open_popup(self):
         if not self._popup or self._watcher.current is None:
             return
         self._popup_open = True
         self._hover = None
         self._popup_key = None
-        self._backdrop = None  # grabbed on first paint, while still hidden
+        self._backdrop = None
         self._last_active = time.monotonic()
         self._paint_popup()
         _user32.SetWindowPos(self._popup, HWND_TOPMOST, 0, 0, 0, 0,
@@ -732,16 +720,15 @@ class TaskbarMediaWidget:
         if key == self._popup_key and not force:
             return
         widget = _rect(self.hwnd)
-        # same width as the widget, a bit thinner than the taskbar
         h = round((tb[3] - tb[1]) * 0.78)
         w = max(widget[2] - widget[0], round(h * 3.4))
         margin = round(5 * scale)
         x = max(tb[0] + margin, min(widget[0], tb[2] - w - margin))
         mon_top = _user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
         if tb[1] - h - margin >= mon_top:
-            y = tb[1] - h - margin  # taskbar at the bottom: open upwards
+            y = tb[1] - h - margin
         else:
-            y = tb[3] + margin      # taskbar at the top: open downwards
+            y = tb[3] + margin
         if self._backdrop is None or self._backdrop[0] != (x, y, w, h):
             try:
                 shot = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
@@ -754,8 +741,6 @@ class TaskbarMediaWidget:
         self._popup_key = key
 
     def _watch_popup(self):
-        """Close the flyout on a click elsewhere or after a while without the
-        cursor over it."""
         pt = wt.POINT()
         _user32.GetCursorPos(ctypes.byref(pt))
         inside = any(r[0] <= pt.x < r[2] and r[1] <= pt.y < r[3]
@@ -772,12 +757,10 @@ class TaskbarMediaWidget:
                 now - self._last_active > POPUP_IDLE:
             self._close_popup()
 
-    # taskbar widget ----------------------------------------------------------
     def _taskbar_slot(self):
-        """(x, height, scale, taskbar_left) in taskbar coords, or None."""
         tb = _rect(self._parent)
         if (tb[2] - tb[0]) < (tb[3] - tb[1]):
-            return None  # vertical taskbar
+            return None
         rebar = _user32.FindWindowExW(self._parent, None, "ReBarWindow32", None)
         x = (_rect(rebar)[0] if rebar else tb[0] + 48) - tb[0]
         try:
