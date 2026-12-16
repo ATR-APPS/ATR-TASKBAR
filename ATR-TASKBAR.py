@@ -50,6 +50,9 @@ _user32.UnhookWinEvent.argtypes  = [wintypes.HANDLE]
 _user32.RegisterShellHookWindow.argtypes   = [wintypes.HWND]
 _user32.DeregisterShellHookWindow.argtypes = [wintypes.HWND]
 _user32.RegisterWindowMessageW.restype     = wintypes.UINT
+_kernel32.GetCurrentProcess.restype        = wintypes.HANDLE
+_kernel32.SetPriorityClass.argtypes        = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
 
 _paused           = False
 _running          = True
